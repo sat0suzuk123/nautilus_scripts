@@ -13,14 +13,20 @@ Behaviour:
   * Directories   -> skipped (can't copy "contents").
   * Binary files  -> skipped (not valid UTF-8 text).
 Directories/binaries/read-errors are counted and reported.
+
+Environment toggles:
+  COPY_CONTENTS_NOTIFY=1   also notify on success (default: silent on success)
+  COPY_CONTENTS_LOG=0      disable /tmp/nautilus-copy-contents.log
 """
 from __future__ import annotations
 
 import os
 import subprocess
 import sys
+import time
 import urllib.parse
 from pathlib import Path
+from shutil import which
 from urllib.parse import urlparse
 
 # Skip files larger than this to avoid stuffing the clipboard with a huge blob.
@@ -29,6 +35,19 @@ IS_MACOS = sys.platform == "darwin"
 OSA_NOTIFY = """on run argv
     display notification (item 2 of argv) with title (item 1 of argv)
 end run"""
+
+LOG_PATH = "/tmp/nautilus-copy-contents.log"
+
+
+def log(msg: str) -> None:
+    if os.environ.get("COPY_CONTENTS_LOG") == "0":
+        return
+    try:
+        from datetime import datetime
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(f"{datetime.now().isoformat(timespec='seconds')} {msg}\n")
+    except OSError:
+        pass
 
 
 # --------------------------------------------------------------------------- #
@@ -75,56 +94,146 @@ def get_selected_paths() -> list[Path]:
 # --------------------------------------------------------------------------- #
 # Clipboard + notifications
 # --------------------------------------------------------------------------- #
-def _clipboard_commands() -> list[list[str]]:
-    """Ordered candidate clipboard-writer commands for this session."""
+# (write_cmd, read_back_cmd) pairs. The read-back is what makes this reliable:
+# every writer here daemonises to serve the selection, and a daemon that dies
+# (or never took ownership) leaves the clipboard silently empty.
+_WRITERS = {
+    "wl-copy": (
+        ["wl-copy", "--type", "text/plain;charset=utf-8"],
+        ["wl-paste", "--no-newline"],
+    ),
+    "xclip": (
+        ["xclip", "-selection", "clipboard"],
+        ["xclip", "-selection", "clipboard", "-o"],
+    ),
+    "xsel": (
+        ["xsel", "--clipboard", "--input"],
+        ["xsel", "--clipboard", "--output"],
+    ),
+    "pbcopy": (["pbcopy"], ["pbpaste"]),
+}
+
+
+def _writer_order() -> list[str]:
+    """Candidate writers, session-native first.
+
+    On Wayland this matters for more than speed: xclip/xsel own the selection
+    as an Xwayland X11 client, and mutter drops the clipboard when that owner
+    exits. Only a native Wayland owner (wl-copy) gets mutter's persistence.
+    """
     if IS_MACOS:
-        return [["pbcopy"]]
-    wayland = [["wl-copy"]]
-    x11 = [["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]]
-    # Prefer the session's native tool, but keep the other as a fallback.
-    return (wayland + x11) if os.environ.get("WAYLAND_DISPLAY") else (x11 + wayland)
+        order = ["pbcopy"]
+    else:
+        wayland, x11 = ["wl-copy"], ["xclip", "xsel"]
+        order = (wayland + x11) if os.environ.get("WAYLAND_DISPLAY") else (x11 + wayland)
+    return [e for e in order if which(e)]
 
 
-def copy_to_clipboard(data: str) -> None:
-    """Write `data` to the clipboard. Raises RuntimeError if no tool works."""
+def _read_back(cmd: list[str]) -> str | None:
+    if which(cmd[0]) is None:
+        return None
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    try:
+        return r.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def copy_to_clipboard(data: str) -> str:
+    """Write `data` to the clipboard, verifying it stuck.
+
+    Returns the name of the tool that worked. Raises RuntimeError if none did.
+    """
     payload = data.encode("utf-8")
+    order = _writer_order()
+    if not order:
+        raise RuntimeError(
+            "No clipboard tool installed (need wl-copy, xclip, xsel, or pbcopy on macOS).\n"
+            "On Wayland install the native one:  sudo apt install wl-clipboard"
+        )
+
     errors: list[str] = []
-    for cmd in _clipboard_commands():
-        exe = cmd[0]
-        from shutil import which
-        if which(exe) is None:
-            continue
+    for exe in order:
+        write_cmd, read_cmd = _WRITERS[exe]
         try:
-            subprocess.run(cmd, input=payload, check=True)
-            return
-        except (OSError, subprocess.CalledProcessError) as e:
-            errors.append(f"{exe}: {e}")
-    raise RuntimeError(
-        "No working clipboard tool found (need wl-copy, xclip, xsel, or pbcopy on macOS).\n"
-        + "\n".join(errors)
-    )
+            # start_new_session detaches the selection-owning daemon from this
+            # script's process group, so it is not reaped when Nautilus cleans
+            # up after the script exits.
+            subprocess.run(
+                write_cmd,
+                input=payload,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as e:
+            errors.append(f"{exe}: write failed: {e}")
+            log(f"WRITE-FAIL {exe}: {e!r}")
+            continue
+
+        # Ownership handover (and, on Wayland, the X11 bridge) is asynchronous.
+        for delay in (0.05, 0.15, 0.4):
+            time.sleep(delay)
+            got = _read_back(read_cmd)
+            if got is not None and got.rstrip("\n") == data.rstrip("\n"):
+                log(f"OK {exe}: {len(payload)} bytes")
+                return exe
+        if got is None:
+            errors.append(f"{exe}: wrote but could not verify (no reader available)")
+            log(f"UNVERIFIED {exe}: no reader")
+            # No reader to check with — assume the write took and stop here.
+            return exe
+        errors.append(f"{exe}: wrote {len(payload)} bytes but clipboard holds {len(got)}")
+        log(f"VERIFY-FAIL {exe}: wrote {len(payload)} got {len(got)}")
+
+    raise RuntimeError("Clipboard write did not stick.\n" + "\n".join(errors))
 
 
 def notify(title: str, body: str, *, warn: bool = False) -> None:
-    """Best-effort desktop notification; falls back to zenity, then stderr."""
-    from shutil import which
+    """Best-effort desktop notification; falls back to zenity, then stderr.
+
+    Successes are silent unless COPY_CONTENTS_NOTIFY=1 — a banner per copy is
+    noise on GNOME, where non-transient notifications also pile up in the tray.
+    Failures always speak up.
+    """
+    log(f"{'WARN' if warn else 'INFO'} {title}: {body}")
+    if not warn and os.environ.get("COPY_CONTENTS_NOTIFY") != "1":
+        return
     if IS_MACOS:
         # Values go through argv, so no AppleScript quoting is needed.
         try:
-            result = subprocess.run(["osascript", "-e", OSA_NOTIFY, title, body], check=False)
+            result = subprocess.run(
+                ["osascript", "-e", OSA_NOTIFY, title, body], check=False, timeout=10
+            )
             if result.returncode == 0:
                 return
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             pass
     if which("notify-send"):
-        args = ["notify-send"]
+        args = ["notify-send", "--app-name=Nautilus Scripts"]
         if warn:
             args += ["--urgency=critical"]
+        else:
+            # transient = don't persist in the tray; synchronous = replace the
+            # previous banner from this script instead of stacking a new one.
+            args += [
+                "--urgency=low",
+                "--expire-time=2000",
+                "--hint=int:transient:1",
+                "--hint=string:x-canonical-private-synchronous:copy-contents",
+            ]
         args += [title, body]
         try:
-            subprocess.run(args, check=False)
+            subprocess.run(args, check=False, timeout=10)
             return
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             pass
     if which("zenity"):
         kind = "--warning" if warn else "--info"
@@ -141,6 +250,7 @@ def notify(title: str, body: str, *, warn: bool = False) -> None:
 # --------------------------------------------------------------------------- #
 def main() -> int:
     paths = get_selected_paths()
+    log(f"selection: {[str(p) for p in paths]}")
     if not paths:
         notify("Copy contents", "Nothing selected.", warn=True)
         return 1
@@ -165,9 +275,11 @@ def main() -> int:
             text = p.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             skipped_binary += 1
+            log(f"SKIP-BINARY {p}")
             continue
-        except OSError:
+        except OSError as e:
             errors += 1
+            log(f"READ-ERROR {p}: {e!r}")
             continue
 
         if multiple:
@@ -192,9 +304,9 @@ def main() -> int:
 
     payload = "\n\n".join(parts) if multiple else parts[0]
     try:
-        copy_to_clipboard(payload)
+        tool = copy_to_clipboard(payload)
     except RuntimeError as e:
-        notify("Copy contents", str(e), warn=True)
+        notify("Copy contents failed", str(e), warn=True)
         return 1
 
     # Success summary
@@ -212,7 +324,7 @@ def main() -> int:
         extras.append(f"{skipped_toobig} oversized skipped")
     if errors:
         extras.append(f"{errors} unreadable")
-    body = f"{len(payload.encode('utf-8'))} bytes to clipboard"
+    body = f"{len(payload.encode('utf-8'))} bytes to clipboard via {tool}"
     if extras:
         body += "  (" + ", ".join(extras) + ")"
     notify("Copy contents", f"{head}\n{body}")
