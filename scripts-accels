@@ -1,0 +1,27 @@
+# Nautilus keyboard shortcuts for Scripts.
+# Install to ~/.config/nautilus/scripts-accels , then run `nautilus -q`.
+#
+# Format (parsed by nautilus_load_custom_accel_for_scripts in
+# src/nautilus-files-view.c):
+#
+#     <accelerator><space><script file name>
+#
+#   * Split on the FIRST space only, so script names may contain spaces.
+#   * The key is the script's *file name*, not its path — scripts in
+#     subfolders (Rename/Replace) are matched by "Replace" alone.
+#   * Accelerator syntax is GTK4's gtk_shortcut_trigger_parse_string:
+#     <Control> <Shift> <Alt> <Super>, plain keys like F3, and `|` for
+#     alternatives (e.g. "F3|<Control>g").
+#   * The file is read once at startup; `nautilus -q` to reload.
+#   * You cannot override a shortcut Nautilus already uses.
+#   * Lines that contain no space (like these comments) are ignored.
+
+<Control><Shift>c Copy contents
+
+# Examples — uncomment what you want:
+# F2 is taken by Rename, <Control><Shift>n by New Folder.
+#<Control><Shift>p Add prefix
+#<Control><Shift>s Add suffix
+#<Control><Shift>d Insert date
+#<Control><Shift>r Replace
+#<Control><Shift>1 Number prefix

@@ -23,7 +23,7 @@ Quick Actions (see [macOS](#macos)).
 
 | Script | What it does |
 | --- | --- |
-| `Copy contents` | Copy the text contents of the selected file(s) to the clipboard. One file → its raw text; N files → concatenated with `===== <name> =====` headers. Directories and non-UTF-8/binary files are skipped and reported. Wayland (`wl-copy`) and X11 (`xclip`/`xsel`) aware. |
+| `Copy contents` | Copy the text contents of the selected file(s) to the clipboard. One file → its raw text; N files → concatenated with `===== <name> =====` headers. Directories and non-UTF-8/binary files are skipped and reported. Wayland (`wl-copy`) and X11 (`xclip`/`xsel`) aware, with read-back verification. |
 
 All operations are **non-overwriting** (`mv -n` semantics) — collisions are
 counted and reported via `zenity`, never silently overwritten.
@@ -51,15 +51,63 @@ chmod +x ~/.local/share/nautilus/scripts/Rename/{Add\ prefix,Add\ suffix,Number\
 install -m 755 "Clipboard/Copy contents" ~/.local/share/nautilus/scripts/
 ```
 
-Requirements (Linux): Python 3.8+, `zenity` (Rename scripts). `Copy contents`
-needs a clipboard writer (`wl-copy` on Wayland, or `xclip`/`xsel` on X11) and
-uses `notify-send`/`zenity` for feedback when available.
+Requirements (Linux): Python 3.8+, `zenity` (Rename scripts). `Copy contents` needs a
+clipboard writer and uses `notify-send`/`zenity` for feedback when available.
+
+**On Wayland, install `wl-clipboard`** — this is not optional in practice:
+
+```sh
+sudo apt install wl-clipboard
+```
+
+`xclip`/`xsel` own the clipboard as Xwayland X11 clients, and mutter discards
+the selection as soon as that owner process exits. `wl-copy` owns it as a
+native Wayland client, which mutter *does* persist. Using `xsel` under GNOME
+Wayland is the usual cause of "the copy sometimes doesn't stick".
 
 If new entries don't appear in the Scripts submenu, restart Nautilus:
 
 ```sh
 nautilus -q
 ```
+
+## Keyboard shortcuts
+
+Nautilus can bind Scripts to keys via `~/.config/nautilus/scripts-accels`:
+
+```sh
+install -m 644 scripts-accels ~/.config/nautilus/scripts-accels
+nautilus -q
+```
+
+Format is `<accelerator><space><script file name>` — one per line, split on
+the *first* space only, so names with spaces work:
+
+```
+<Control><Shift>c Copy contents
+F3 Replace
+```
+
+* The key is the script's **file name**, not its path — scripts in subfolders
+  (`Rename/Replace`) are matched by `Replace` alone.
+* Accelerators use GTK4 syntax (`<Control>`, `<Shift>`, `<Alt>`, `<Super>`,
+  bare keys like `F3`, `|` for alternatives).
+* The file is read once at startup — `nautilus -q` to reload.
+* You cannot override an accelerator Nautilus already uses (`F2`, `<Ctrl>C`, …).
+* The shortcut fires when the file view has focus, on the current selection.
+
+## Notifications
+
+`Copy contents` is **silent on success** by default — a banner per copy is
+noise, and on GNOME non-transient notifications also accumulate in the tray.
+Failures always notify. To get success banners back:
+
+```sh
+COPY_CONTENTS_NOTIFY=1   # transient, low-urgency, replaces its own previous banner
+```
+
+Set it in the Nautilus environment (e.g. `~/.config/environment.d/`) — a shell
+export won't reach a script launched by Nautilus.
 
 ## macOS
 
@@ -100,6 +148,11 @@ Every rename attempt is logged to `/tmp/nautilus-rename.log` with the
 src/dst paths and the outcome (`OK`, `SKIP`, `RENAME-ERROR`,
 `PHANTOM-RENAME`, `EXISTS-CHECK-ERROR`). Useful when something silently
 fails on a network mount.
+
+`Copy contents` logs to `/tmp/nautilus-copy-contents.log`: the resolved
+selection, per-file skips (`SKIP-BINARY`, `READ-ERROR`), and the clipboard
+outcome (`OK <tool>`, `WRITE-FAIL`, `VERIFY-FAIL`, `UNVERIFIED`). Set
+`COPY_CONTENTS_LOG=0` to disable.
 
 ## Related work
 
